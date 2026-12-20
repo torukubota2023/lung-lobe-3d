@@ -54,6 +54,7 @@
   <label>折り目の位置 <span id="vFold"></span></label><input id="sFold" type="range" min="30" max="70" step="0.5">
   <label>目の高さ <span id="vH"></span></label><input id="sH" type="range" min="0.4" max="2.6" step="0.05">
   <label>目までの距離 <span id="vD"></span></label><input id="sD" type="range" min="1.2" max="5" step="0.05">
+  <div class="row"><button id="bFlipX" class="pill"></button></div>
   <div style="margin-top:8px;color:#aab3c5;line-height:1.6">折り目の点線を本体の折り目に合わせます。高さと距離は画面の幅を1とした値です。</div>
 </div>
 <div id="bar">
@@ -95,7 +96,7 @@ function screenVP(pa,pb,pc,pe,n,f){
 // ---------- 設定（端末に保存。保存できない環境ではその場かぎり） ----------
 const store={get(k,d){try{const v=localStorage.getItem("lung3d."+k);return v===null?d:JSON.parse(v);}catch(e){return d;}},
              set(k,v){try{localStorage.setItem("lung3d."+k,JSON.stringify(v));}catch(e){}}};
-const S={mode:store.get("mode",null), fold:store.get("fold",50), eyeH:store.get("eyeH",1.25), eyeD:store.get("eyeD",2.6)};
+const S={mode:store.get("mode",null), fold:store.get("fold",50), eyeH:store.get("eyeH",1.25), eyeD:store.get("eyeD",2.6), flipX:store.get("flipX",false)};
 const $=id=>document.getElementById(id);
 const canvas=$("gl");
 const gl=canvas.getContext("webgl2",{antialias:true,alpha:false,powerPreference:"high-performance"});
@@ -299,12 +300,14 @@ function syncPanel(){
   $("sFold").value=S.fold;$("sH").value=S.eyeH;$("sD").value=S.eyeD;
   $("vFold").textContent=S.fold+"%";$("vH").textContent=(+S.eyeH).toFixed(2);$("vD").textContent=(+S.eyeD).toFixed(2);
   $("mL").classList.toggle("on",mode()==="L");$("mF").classList.toggle("on",mode()==="F");
+  $("bFlipX").textContent="カメラの左右を逆にする："+(S.flipX?"入":"切");$("bFlipX").classList.toggle("on",!!S.flipX);
   const open=$("panel").style.display==="block";
   $("hinge").style.display=open&&mode()==="L"?"block":"none";$("hinge").style.top=S.fold+"%";
 }
 $("gear").onclick=()=>{$("panel").style.display=$("panel").style.display==="block"?"none":"block";syncPanel();};
 $("mL").onclick=()=>{S.mode="L";store.set("mode","L");syncPanel();};
 $("mF").onclick=()=>{S.mode="F";store.set("mode","F");syncPanel();};
+$("bFlipX").onclick=()=>{S.flipX=!S.flipX;store.set("flipX",S.flipX);syncPanel();};
 for(const [id,key] of [["sFold","fold"],["sH","eyeH"],["sD","eyeD"]])$(id).oninput=e=>{S[key]=+e.target.value;store.set(key,S[key]);syncPanel();};
 syncPanel();
 
@@ -349,7 +352,7 @@ function trackLoop(now){
       const lay=layout(), D0=Math.hypot(lay.eye0[1],lay.eye0[2]);
       const k=Math.min(2,Math.max(0.5,ref.w/lastFace.w)), dist=D0*k;
       eyeScaleT=k;
-      eyeOffT=[-(lastFace.x-ref.x)*2*TAN_HALF_FOV*dist, -(lastFace.y-ref.y)*2*TAN_HALF_FOV*lastFace.aspect*dist, 0];
+      eyeOffT=[(S.flipX?1:-1)*(lastFace.x-ref.x)*2*TAN_HALF_FOV*dist, -(lastFace.y-ref.y)*2*TAN_HALF_FOV*lastFace.aspect*dist, 0];
     }
   }
   requestAnimationFrame(trackLoop);
