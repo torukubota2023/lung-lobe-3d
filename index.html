@@ -80,6 +80,7 @@ function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r
 function translate(x,y,z){return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]);}
 function scale(x,y,z){return new Float32Array([x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]);}
 function rotY(t){const c=Math.cos(t),s=Math.sin(t);return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);}
+function rotX(t){const c=Math.cos(t),s=Math.sin(t);return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]);}
 function applyM(m,p){const x=p[0],y=p[1],z=p[2];const w=m[3]*x+m[7]*y+m[11]*z+m[15];
   return [(m[0]*x+m[4]*y+m[8]*z+m[12])/w,(m[1]*x+m[5]*y+m[9]*z+m[13])/w,(m[2]*x+m[6]*y+m[10]*z+m[14])/w];}
 // 画面を「窓」とみなす遠近（Kooima の一般化透視投影）。pa=左下, pb=右下, pc=左上, pe=目の位置
@@ -168,12 +169,14 @@ function smoothNormals(pos,idx){
 const bin=Uint8Array.from(atob(B64),c=>c.charCodeAt(0));
 const mn=META.min, mx=META.max, MODEL_H=mx[1]-mn[1];
 const cx=(mn[0]+mx[0])/2, cz=(mn[2]+mx[2])/2;
+const SAMP=[];                                    // 模型の外形の見本点（中心を原点に。傾けたときの置き方の計算に使う）
 const groups=META.groups.map(g=>{
   const q=new Uint16Array(bin.buffer,g.pos_off,g.nv*3), pos=new Float32Array(g.nv*3);
   for(let i=0;i<g.nv;i++){ // 高さ1・足元 y=0・左右と前後は中央に正規化
     pos[i*3]=(mn[0]+q[i*3]/65535*(mx[0]-mn[0])-cx)/MODEL_H;
     pos[i*3+1]=(q[i*3+1]/65535*(mx[1]-mn[1]))/MODEL_H;
     pos[i*3+2]=(mn[2]+q[i*3+2]/65535*(mx[2]-mn[2])-cz)/MODEL_H;}
+  for(let i=0;i<g.nv;i+=9)SAMP.push(pos[i*3],pos[i*3+1]-0.5,pos[i*3+2]);
   const wb=new Uint8Array(bin.buffer,g.w_off,g.nv), w=new Float32Array(g.nv); for(let i=0;i<g.nv;i++)w[i]=wb[i]/255;
   const idx=g.index_bytes===2?new Uint16Array(bin.buffer,g.idx_off,g.nt*3):new Uint32Array(bin.buffer,g.idx_off,g.nt*3);
   return Object.assign({},g,{mesh:makeMesh(pos,smoothNormals(pos,idx),w,idx)});
@@ -197,11 +200,31 @@ const css=c=>"rgb("+c.map(v=>Math.round(Math.pow(v,1/2.2)*255)).join(",")+")";
 const colOf=k=>META.groups.find(g=>g.key===k).color;
 $("legend").innerHTML=[["上葉",colOf("上葉R")],["中葉",colOf("中葉R")],["下葉",colOf("下葉R")],["舌区（上葉の一部）",LING]]
   .map(([t,c])=>`<div><i style="background:${css(c)}"></i>${t}</div>`).join("");
-function viewLabel(rot){const c=Math.cos(rot),s=Math.sin(rot);
-  if(c>0.7)return "前から（患者の右＝画面の左）"; if(c<-0.7)return "背中から（患者の右＝画面の右）"; return s>0?"右の側面":"左の側面";}
+function viewLabel(rot,pitch){const c=Math.cos(rot),s=Math.sin(rot);
+  const a=c>0.7?"前から（患者の右＝画面の左）":c<-0.7?"背中から（患者の右＝画面の右）":s>0?"右の側面":"左の側面";
+  const b=pitch>1.2?"・真上から":pitch>0.3?"・上から":pitch<-1.2?"・真下から":pitch<-0.3?"・下から":"";
+  return a+b;}
 
 // ---------- 状態 ----------
 let rot=0, rotTarget=null, rotVel=0, dragging=false, lastX=0;
+let pitch=0, pitchTarget=null, lastY=0, dragAxis=null, dragX0=0, dragY0=0;   // pitch：上下の傾き（＋で上から見る）。±90度まで
+const PITCH_MAX=Math.PI/2;
+// 傾けた模型の置き方：中心まわりに傾け、いちばん低い点が台座の上面に乗る高さへ移す。縦の画面から上へはみ出すときだけ、収まるまで縮める
+let poseKey="", poseM=null;
+function bodyPose(lay){
+  const limit=0.97*(lay.L?lay.hTop:lay.H-lay.yb), s=lay.size, e=lay.eye0;
+  const key=[rot.toFixed(4),pitch.toFixed(4),s,lay.zc,limit,e[1],e[2]].join();
+  if(key===poseKey)return poseM;
+  const cy=Math.cos(rot),sy=Math.sin(rot),cp=Math.cos(pitch),sp=Math.sin(pitch), n=SAMP.length/3;
+  const py=new Float32Array(n), pz=new Float32Array(n); let minY=1e9;
+  for(let i=0;i<n;i++){const y=SAMP[i*3+1], z1=-sy*SAMP[i*3]+cy*SAMP[i*3+2];
+    py[i]=cp*y-sp*z1; pz[i]=sp*y+cp*z1; if(py[i]<minY)minY=py[i];}
+  const ty=-minY;
+  const top=k=>{let m=-1e9;for(let i=0;i<n;i++){const wy=s*(PED_H+k*(py[i]+ty)), wz=lay.zc+s*k*pz[i], h=e[1]+(wy-e[1])*e[2]/(e[2]-wz);if(h>m)m=h;}return m;};
+  let k=1; if(top(1)>limit){let lo=0.4,hi=1;for(let j=0;j<12;j++){const mid=(lo+hi)/2;if(top(mid)>limit)hi=mid;else lo=mid;}k=lo;}
+  poseKey=key; poseM=mul(scale(k,k,k),mul(translate(0,ty,0),mul(rotX(pitch),mul(rotY(rot),translate(0,-0.5,0)))));
+  poseM.k=k; return poseM;
+}
 let eyeOff=[0,0,0], eyeScale=1, eyeOffT=[0,0,0], eyeScaleT=1;   // 顔の追跡による目の位置のずれ
 let Wpx=1,Hpx=1;
 function autoMode(){return innerHeight/innerWidth>=1.15?"L":"F";}
@@ -236,7 +259,7 @@ const PED_COL=[0.030,0.033,0.040], I4=translate(0,0,0);
 function drawScene(vp,eye,lay){
   gl.uniformMatrix4fv(U.uVP,false,vp);gl.uniform3fv(U.uEye,eye);
   const s=lay.size, base=translate(0,0,lay.zc);
-  const pedM=mul(base,scale(s,s,s)), bodyM=mul(base,mul(translate(0,PED_H*s,0),mul(rotY(rot),scale(s,s,s))));
+  const pedM=mul(base,scale(s,s,s)), bodyM=mul(base,mul(translate(0,PED_H*s,0),mul(scale(s,s,s),bodyPose(lay))));
   const flip=scale(1,-1,1);
   gl.uniform3fv(U.uCenter,[0,0,lay.zc]);gl.uniform1f(U.uR,PED_R*s*2.3);
   const solid=groups.filter(g=>g.alpha>=1), glass=groups.filter(g=>g.alpha<1);
@@ -272,6 +295,7 @@ function frame(now){
   const dt=Math.min(0.1,Math.max(0.001,(now-lastT)/1000||0.016));lastT=now;     // 描画間隔に左右されない動きにする
   if(rotTarget!==null){const d=rotTarget-rot;rot+=d*(1-Math.exp(-dt*7));if(Math.abs(d)<0.002){rot=rotTarget;rotTarget=null;}}
   else if(!dragging&&Math.abs(rotVel)>0.0002){rot+=rotVel*dt*60;rotVel*=Math.exp(-dt*3.7);}
+  if(pitchTarget!==null){const d=pitchTarget-pitch;pitch+=d*(1-Math.exp(-dt*7));if(Math.abs(d)<0.002){pitch=pitchTarget;pitchTarget=null;}}
   const ke=1-Math.exp(-dt*17);
   for(let i=0;i<3;i++)eyeOff[i]+=(eyeOffT[i]-eyeOff[i])*ke; eyeScale+=(eyeScaleT-eyeScale)*ke;
   const lay=layout(), eye=eyeNow(lay);
@@ -282,18 +306,22 @@ function frame(now){
     gl.viewport(0,Hpx-lay.fy,Wpx,lay.fy);drawScene(vpTop(lay,eye),eye,lay);
     gl.viewport(0,0,Wpx,Hpx-lay.fy);drawScene(vpBot(lay,eye),eye,lay);
   }else drawScene(vpFlat(lay,eye),eye,lay);
-  $("view").textContent=viewLabel(rot);
+  $("view").textContent=viewLabel(rot,pitch);
   $("bFlip").textContent=Math.cos(rotTarget===null?rot:rotTarget)>0?"背面を見る":"前面を見る";
   requestAnimationFrame(frame);
 }
 
 // ---------- 操作 ----------
-canvas.addEventListener("pointerdown",e=>{dragging=true;lastX=e.clientX;rotVel=0;rotTarget=null;canvas.setPointerCapture(e.pointerId);});
-canvas.addEventListener("pointermove",e=>{if(!dragging)return;const dx=e.clientX-lastX;lastX=e.clientX;rotVel=dx/innerWidth*4.2;rot+=rotVel;});
+// 左右になぞると回転、上下になぞると傾き。なぞり始めの向きで、その1回の操作をどちらかに決める（回すつもりで傾くのを防ぐ）
+canvas.addEventListener("pointerdown",e=>{dragging=true;dragAxis=null;lastX=dragX0=e.clientX;lastY=dragY0=e.clientY;rotVel=0;rotTarget=null;pitchTarget=null;canvas.setPointerCapture(e.pointerId);});
+canvas.addEventListener("pointermove",e=>{if(!dragging)return;const dx=e.clientX-lastX,dy=e.clientY-lastY;lastX=e.clientX;lastY=e.clientY;
+  if(!dragAxis){const ax=Math.abs(e.clientX-dragX0),ay=Math.abs(e.clientY-dragY0);if(Math.max(ax,ay)<6)return;dragAxis=ax>=ay?"x":"y";}
+  if(dragAxis==="x"){rotVel=dx/innerWidth*4.2;rot+=rotVel;}
+  else pitch=Math.max(-PITCH_MAX,Math.min(PITCH_MAX,pitch+dy/innerWidth*4.2));});
 for(const ev of ["pointerup","pointercancel"])canvas.addEventListener(ev,()=>{dragging=false;});
 function nearest(target){const k=Math.round((rot-target)/(2*Math.PI));return target+k*2*Math.PI;}
 $("bFlip").onclick=()=>{const front=Math.cos(rotTarget===null?rot:rotTarget)>0;rotVel=0;rotTarget=nearest(front?Math.PI:0);};
-$("bCenter").onclick=()=>{rotVel=0;rotTarget=nearest(0);recenter();toast(tracking?"今の顔の位置を正面として合わせ直しました。":"正面に戻しました。",1800);};
+$("bCenter").onclick=()=>{rotVel=0;rotTarget=nearest(0);pitchTarget=0;recenter();toast(tracking?"今の顔の位置を正面として合わせ直しました。":"正面に戻しました。",1800);};
 
 // 設定パネル
 function syncPanel(){
@@ -320,7 +348,7 @@ const video=$("cam");
 function recenter(){ref=lastFace?Object.assign({},lastFace):null;eyeOffT=[0,0,0];eyeScaleT=1;}
 async function startCam(){
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia||!window.isSecureContext){
-    toast("カメラは https で開いたときだけ使えます。指で左右になぞると模型が回ります。",5200);return;}
+    toast("カメラは https で開いたときだけ使えます。指で左右になぞると模型が回り、上下になぞると傾きます。",5200);return;}
   $("bCam").textContent="準備中…";
   try{
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:640},height:{ideal:480}},audio:false});
@@ -372,8 +400,8 @@ window.__selftest=function(){
   }
   return out;
 };
-window.__state=()=>({mode:mode(),layout:layout(),rot,tracking,groups:groups.length});
-window.__setRot=r=>{rot=r;rotTarget=null;rotVel=0;};   // 検査用
+window.__state=()=>({mode:mode(),layout:layout(),rot,pitch,poseK:poseM&&poseM.k,tracking,groups:groups.length});
+window.__setRot=(r,p)=>{rot=r;rotTarget=null;rotVel=0;if(p!==undefined){pitch=p;pitchTarget=null;}};   // 検査用
 requestAnimationFrame(frame);
 </script>
 </body>
